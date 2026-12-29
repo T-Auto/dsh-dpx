@@ -1184,6 +1184,9 @@ pub fn log_line(root: &Path, message: &str) {
 
 fn navigate(app: &tauri::AppHandle, url: &str) {
     let Ok(parsed) = tauri::Url::parse(url) else { return };
+    if let Some(window) = app.get_webview_window(windows::MAIN) {
+        purge_dsh_auth_cookies(app, &window);
+    }
     let app_for_thread = app.clone();
     let app_for_window = app.clone();
     let fallback = url.to_string();
@@ -1195,6 +1198,41 @@ fn navigate(app: &tauri::AppHandle, url: &str) {
             }
         }
     });
+}
+
+/// DSH derives its authentication cookie name from the server authority:
+/// `dsh-auth-<base64url(sha256(authority))>`. The desktop shell starts DSH with
+/// `--port 0`, so every launch gets a new random port and therefore a new cookie
+/// name. WebView2's cookie jar ignores ports and keeps each cookie for 30 days,
+/// so without pruning the `Cookie` header grows until Node rejects the request
+/// with 431 and the UI can no longer load its plugins.
+fn is_dsh_auth_cookie(name: &str) -> bool {
+    name.starts_with("dsh-auth-")
+}
+
+/// Remove every stale DSH authentication cookie from this environment's dedicated
+/// WebView2 profile before navigating to a freshly started DSH.
+///
+/// This stays on the caller's thread on purpose: [`tauri::WebviewWindow::cookies`]
+/// waits for the event loop, and calling it from the UI thread deadlocks on
+/// Windows. [`navigate`] runs on the DSH stdout reader thread, so it is safe
+/// here. Cookie access must never prevent navigation: errors are logged and
+/// ignored.
+fn purge_dsh_auth_cookies(app: &tauri::AppHandle, window: &tauri::WebviewWindow) {
+    let cookies = match window.cookies() {
+        Ok(cookies) => cookies,
+        Err(error) => {
+            crate::log_ui(app, &format!("could not inspect cookies before navigation: {error}"));
+            return;
+        }
+    };
+    let mut removed = 0usize;
+    for cookie in cookies {
+        if is_dsh_auth_cookie(cookie.name()) && window.delete_cookie(cookie).is_ok() {
+            removed += 1;
+        }
+    }
+    crate::log_ui(app, &format!("removed {removed} stale dsh-auth cookie(s) before navigation"));
 }
 
 fn webview_data_dir(root: &Path) -> PathBuf {
@@ -1239,6 +1277,21 @@ mod tests {
     #[test]
     fn url_extraction_is_shared_with_the_launcher() {
         assert!(extract_url("dsh web: http://127.0.0.1:1/?token=x").is_some());
+    }
+
+    #[test]
+    fn dsh_authentication_cookie_names_are_recognised() {
+        assert!(crate::is_dsh_auth_cookie("dsh-auth-"));
+        assert!(crate::is_dsh_auth_cookie("dsh-auth-abc-123_xyz"));
+    }
+
+    #[test]
+    fn other_cookie_names_are_not_treated_as_dsh_authentication_cookies() {
+        assert!(!crate::is_dsh_auth_cookie(""));
+        assert!(!crate::is_dsh_auth_cookie("dsh-auth"));
+        assert!(!crate::is_dsh_auth_cookie("dsh_auth-abc"));
+        assert!(!crate::is_dsh_auth_cookie("x-dsh-auth-abc"));
+        assert!(!crate::is_dsh_auth_cookie("DSH-AUTH-abc"));
     }
 
     /// Clicking X twice while the first shutdown is still tearing down the DSH
